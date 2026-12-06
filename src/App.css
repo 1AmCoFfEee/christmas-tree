@@ -988,6 +988,89 @@
   color: #e8c98e;
 }
 
+.gallery-manager {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 0 14px;
+}
+
+.gallery-manager-button {
+  position: relative;
+  display: inline-flex;
+  min-height: 31px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border: 1px solid rgba(232, 201, 142, 0.18);
+  border-radius: 2px;
+  background: rgba(232, 201, 142, 0.035);
+  color: rgba(238, 232, 221, 0.72);
+  font: inherit;
+  font-size: 8px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: color 180ms ease, border-color 180ms ease, background 180ms ease, opacity 180ms ease;
+}
+
+.gallery-manager-button:hover,
+.gallery-manager-button:focus-visible {
+  border-color: rgba(232, 201, 142, 0.55);
+  background: rgba(232, 201, 142, 0.09);
+  color: #e8c98e;
+}
+
+.gallery-manager-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.38;
+}
+
+.gallery-manager-button input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.gallery-manager-danger {
+  border-color: rgba(211, 131, 117, 0.25);
+  color: rgba(232, 171, 156, 0.76);
+}
+
+.gallery-manager-danger:hover,
+.gallery-manager-danger:focus-visible {
+  border-color: rgba(211, 131, 117, 0.62);
+  background: rgba(211, 131, 117, 0.09);
+  color: #f0b2a5;
+}
+
+.gallery-manager-done {
+  color: #e8c98e;
+}
+
+.photo-library-error {
+  margin: 8px 0;
+  color: #edb3a5;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.gallery-storage-error {
+  flex: 0 0 auto;
+  margin: 0 0 10px;
+}
+
+.gallery-loading {
+  flex: 0 0 auto;
+  margin: 6px 0;
+}
+
 .gallery-grid {
   display: grid;
   flex: 1 1 auto;
@@ -1001,10 +1084,19 @@
 }
 
 .gallery-tile {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 9px;
   min-width: 0;
+  gap: 9px;
+}
+
+.gallery-tile-open {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  gap: 9px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -1013,7 +1105,13 @@
   cursor: pointer;
 }
 
+.gallery-tile-open:focus-visible .gallery-tile-image {
+  outline: 1px solid rgba(232, 201, 142, 0.8);
+  outline-offset: 3px;
+}
+
 .gallery-tile-image {
+  position: relative;
   display: grid;
   width: 100%;
   aspect-ratio: 3 / 4;
@@ -1027,6 +1125,76 @@
 .gallery-tile:hover .gallery-tile-image {
   transform: translateY(-4px);
   box-shadow: 0 14px 42px rgba(232, 201, 142, 0.11);
+}
+
+.gallery-tile-selected .gallery-tile-image {
+  outline: 1px solid rgba(232, 201, 142, 0.85);
+  outline-offset: 2px;
+}
+
+.gallery-tile-selected-mark {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: grid;
+  width: 19px;
+  height: 19px;
+  place-items: center;
+  border-radius: 50%;
+  background: #e8c98e;
+  color: #090909;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.gallery-delete-button {
+  position: absolute;
+  z-index: 2;
+  top: 7px;
+  right: 7px;
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border: 1px solid rgba(0, 0, 0, 0.24);
+  border-radius: 50%;
+  background: rgba(8, 8, 8, 0.76);
+  color: #e8c98e;
+  opacity: 0;
+  cursor: pointer;
+  transform: scale(0.9);
+  transition: opacity 180ms ease, transform 180ms ease, color 180ms ease, background 180ms ease;
+}
+
+.gallery-delete-button svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.45;
+}
+
+.gallery-grid-editing .gallery-tile:hover .gallery-delete-button,
+.gallery-grid-editing .gallery-tile:focus-within .gallery-delete-button {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.gallery-delete-button:hover,
+.gallery-delete-button:focus-visible {
+  background: #a95248;
+  color: #fff3e7;
+}
+
+.gallery-delete-button:disabled {
+  cursor: default;
+}
+
+.gallery-tile-deleting {
+  animation: memory-delete-out 420ms cubic-bezier(0.45, 0, 0.8, 0.4) both;
+  pointer-events: none;
 }
 
 .gallery-tile-image img {
@@ -1109,6 +1277,10 @@
   color: rgba(238, 232, 221, 0.5);
   font-size: 12px;
   text-align: center;
+}
+
+@keyframes memory-delete-out {
+  to { opacity: 0; filter: blur(2px); transform: scale(0.84); }
 }
 
 @keyframes intro-copy-in {
@@ -1226,6 +1398,23 @@
     gap: 14px;
   }
 
+  .gallery-manager {
+    gap: 6px;
+    padding-bottom: 10px;
+  }
+
+  .gallery-manager-button {
+    min-height: 30px;
+    padding: 7px 8px;
+    font-size: 7px;
+    letter-spacing: 0.07em;
+  }
+
+  .gallery-delete-button {
+    width: 32px;
+    height: 32px;
+  }
+
   .gallery-slide-frame {
     max-width: 82vw;
   }
@@ -1238,6 +1427,13 @@
   .slide-arrow {
     width: 34px;
     height: 34px;
+  }
+}
+
+@media (hover: none) {
+  .gallery-grid-editing .gallery-delete-button {
+    opacity: 1;
+    transform: scale(1);
   }
 }
 

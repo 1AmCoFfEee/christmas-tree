@@ -14,6 +14,7 @@ import { MathUtils } from 'three';
 import * as random from 'maath/random';
 import { GestureRecognizer, FilesetResolver, DrawingUtils } from "@mediapipe/tasks-vision";
 import { formatMusicTime, useMusicPlayer } from './useMusicPlayer';
+import { loadPhotoLibrary, savePhotoLibraryChanges, saveUploadedPhotos, type StoredPhoto } from './photoStorage';
 
 // --- 动态生成照片列表 (top.png + 1.png 到 31.png) ---
 const TOTAL_NUMBERED_PHOTOS = 7;
@@ -21,6 +22,23 @@ const PHOTO_ASSET_BASE = `${import.meta.env.BASE_URL}photos/`;
 const bodyPhotoPaths = [
   `${PHOTO_ASSET_BASE}top.png`,
   ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, i) => `${PHOTO_ASSET_BASE}${i + 1}.png`)
+];
+
+type MemoryPhoto = {
+  id: string;
+  name: string;
+  src: string;
+  kind: 'builtin' | 'uploaded';
+};
+
+const DEFAULT_MEMORY_PHOTOS: MemoryPhoto[] = [
+  { id: 'builtin:top.png', name: 'top.png', src: bodyPhotoPaths[0], kind: 'builtin' },
+  ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, index) => ({
+    id: `builtin:${index + 1}.png`,
+    name: `${index + 1}.png`,
+    src: bodyPhotoPaths[index + 1],
+    kind: 'builtin' as const
+  }))
 ];
 
 type ThemeId = 'champagne' | 'rose' | 'frozen' | 'emerald' | 'celestial';
@@ -446,22 +464,58 @@ const Foliage = ({ state, theme, quality, focusActive }: { state: 'CHAOS' | 'FOR
 };
 
 // --- Component: Photo Ornaments (Double-Sided Polaroid) ---
-const PhotoOrnaments = ({ state, photoPaths, onSelectPhoto, quality }: {
+const PhotoOrnaments = (props: {
   state: 'CHAOS' | 'FORMED';
-  photoPaths: string[];
-  onSelectPhoto: (path: string) => void;
+  photos: MemoryPhoto[];
+  deletingPhotoIds: ReadonlySet<string>;
+  onSelectPhoto: (id: string) => void;
+  quality: QualityLevel;
+}) => props.photos.length > 0 ? <PhotoOrnamentsWithTextures {...props} /> : null;
+
+const PhotoOrnamentsWithTextures = ({ state, photos, deletingPhotoIds, onSelectPhoto, quality }: {
+  state: 'CHAOS' | 'FORMED';
+  photos: MemoryPhoto[];
+  deletingPhotoIds: ReadonlySet<string>;
+  onSelectPhoto: (id: string) => void;
   quality: QualityLevel;
 }) => {
-  const textures = useTexture(photoPaths);
+  const photoSources = useMemo(() => photos.map(photo => photo.src), [photos]);
+  const textures = useTexture(photoSources);
   const count = Math.max(12, Math.floor(CONFIG.counts.ornaments * QUALITY[quality].ornaments));
   const groupRef = useRef<THREE.Group>(null);
   const lookTargetRef = useRef(new THREE.Vector3());
+  const previousAssignmentsRef = useRef<string[]>([]);
+  const textureCacheRef = useRef(new Map<string, THREE.Texture>());
 
   const borderGeometry = useMemo(() => new THREE.PlaneGeometry(1.2, 1.5), []);
   const photoGeometry = useMemo(() => new THREE.PlaneGeometry(1, 1), []);
+  const photoIds = useMemo(() => photos.map(photo => photo.id), [photos]);
+  const photoById = useMemo(() => new Map(photos.map(photo => [photo.id, photo])), [photos]);
+  const assignedPhotos = useMemo(() => {
+    const activeIds = new Set(photoIds);
+    const assignments = new Array(count).fill('').map((_, index) => {
+      const previousId = previousAssignmentsRef.current[index];
+      return previousId && activeIds.has(previousId) ? previousId : photoIds[index % photoIds.length];
+    });
+    const assignmentCounts = new Map<string, number>();
+    assignments.forEach(id => assignmentCounts.set(id, (assignmentCounts.get(id) ?? 0) + 1));
+
+    photoIds.forEach(id => {
+      if ((assignmentCounts.get(id) ?? 0) > 0) return;
+      const donorIndex = assignments.findIndex(assignedId => (assignmentCounts.get(assignedId) ?? 0) > 1);
+      if (donorIndex < 0) return;
+      const previousId = assignments[donorIndex];
+      assignmentCounts.set(previousId, (assignmentCounts.get(previousId) ?? 1) - 1);
+      assignments[donorIndex] = id;
+      assignmentCounts.set(id, 1);
+    });
+
+    previousAssignmentsRef.current = assignments;
+    return assignments.map(id => photoById.get(id)).filter((photo): photo is MemoryPhoto => photo !== undefined);
+  }, [count, photoById, photoIds]);
 
   const data = useMemo(() => {
-    return new Array(count).fill(0).map((_, i) => {
+    return new Array(count).fill(0).map(() => {
       const chaosPos = new THREE.Vector3((Math.random()-0.5)*44, (Math.random()-0.5)*44, (Math.random()-0.5)*44);
       const h = CONFIG.tree.height; const y = (Math.random() * h) - (h / 2);
       const rBase = CONFIG.tree.radius;
@@ -473,10 +527,6 @@ const PhotoOrnaments = ({ state, photoPaths, onSelectPhoto, quality }: {
       const baseScale = isBig ? 1.45 : 0.62 + Math.random() * 0.38;
       const weight = 0.8 + Math.random() * 1.2;
       const borderColor = ['#F8F1E5', '#E8C98E', '#D8A7A0', '#FFF5E4'][Math.floor(Math.random() * 4)];
-      const texture = textures[i % textures.length];
-      const image = texture.image as { width?: number; height?: number } | undefined;
-      const aspect = image?.width && image?.height ? image.width / image.height : 1;
-      const photoScale = aspect >= 1 ? [1, 1 / aspect] : [aspect, 1];
 
       const rotationSpeed = {
         x: (Math.random() - 0.5) * 1.0,
@@ -487,17 +537,38 @@ const PhotoOrnaments = ({ state, photoPaths, onSelectPhoto, quality }: {
 
       return {
         chaosPos, targetPos, scale: baseScale, weight,
-        textureIndex: i % textures.length,
-        photoScale,
         borderColor,
         currentPos: chaosPos.clone(),
         chaosRotation,
         rotationSpeed,
         wobbleOffset: Math.random() * 10,
-        wobbleSpeed: 0.5 + Math.random() * 0.5
+        wobbleSpeed: 0.5 + Math.random() * 0.5,
+        opacity: 1,
+        assignedPhotoId: ''
       };
     });
-  }, [textures, count]);
+  }, [count]);
+
+  useEffect(() => {
+    photoSources.forEach((source, index) => textureCacheRef.current.set(source, textures[index]));
+    const activeSources = new Set(photoSources);
+    textureCacheRef.current.forEach((texture, source) => {
+      if (activeSources.has(source)) return;
+      texture.dispose();
+      useTexture.clear(source);
+      textureCacheRef.current.delete(source);
+    });
+  }, [photoSources, textures]);
+
+  useEffect(() => () => {
+    textureCacheRef.current.forEach((texture, source) => {
+      texture.dispose();
+      useTexture.clear(source);
+    });
+    textureCacheRef.current.clear();
+    borderGeometry.dispose();
+    photoGeometry.dispose();
+  }, [borderGeometry, photoGeometry]);
 
   useFrame((stateObj, delta) => {
     if (!groupRef.current) return;
@@ -506,9 +577,24 @@ const PhotoOrnaments = ({ state, photoPaths, onSelectPhoto, quality }: {
 
     groupRef.current.children.forEach((group, i) => {
       const objData = data[i];
+      const photo = assignedPhotos[i];
+      if (!photo) return;
+      if (objData.assignedPhotoId !== photo.id) {
+        objData.assignedPhotoId = photo.id;
+        objData.opacity = 1;
+      }
+      objData.opacity = MathUtils.damp(objData.opacity, deletingPhotoIds.has(photo.id) ? 0 : 1, 12, delta);
+      group.scale.setScalar(objData.scale * objData.opacity);
       const target = isFormed ? objData.targetPos : objData.chaosPos;
       objData.currentPos.lerp(target, 1 - Math.exp(-delta * (isFormed ? 3.2 : 2.6) * objData.weight));
       group.position.copy(objData.currentPos);
+      group.children.forEach(child => {
+        if (!(child instanceof THREE.Mesh)) return;
+        const materials = Array.isArray(child.material) ? child.material : [child.material];
+        materials.forEach(material => {
+          material.opacity = objData.opacity;
+        });
+      });
 
       if (isFormed) {
          lookTargetRef.current.set(group.position.x * 2, group.position.y + 0.5, group.position.z * 2);
@@ -529,26 +615,36 @@ const PhotoOrnaments = ({ state, photoPaths, onSelectPhoto, quality }: {
 
   return (
     <group ref={groupRef}>
-      {data.map((obj, i) => (
+      {data.map((obj, i) => {
+        const photo = assignedPhotos[i];
+        if (!photo) return null;
+        const texture = textures[photos.findIndex(item => item.id === photo.id)];
+        const image = texture.image as { width?: number; height?: number } | undefined;
+        const aspect = image?.width && image?.height ? image.width / image.height : 1;
+        const photoScale = aspect >= 1 ? [1, 1 / aspect] : [aspect, 1];
+        return (
         <group
-          key={i}
+          key={`${i}:${photo.id}`}
           scale={[obj.scale, obj.scale, obj.scale]}
           rotation={state === 'CHAOS' ? obj.chaosRotation : [0,0,0]}
-          onClick={() => onSelectPhoto(photoPaths[obj.textureIndex])}
+          onClick={() => onSelectPhoto(photo.id)}
         >
-          <mesh geometry={photoGeometry} position={[0, 0, 0.015]} scale={[obj.photoScale[0], obj.photoScale[1], 1]}>
+          <mesh geometry={photoGeometry} position={[0, 0, 0.015]} scale={[photoScale[0], photoScale[1], 1]}>
             <meshStandardMaterial
-              map={textures[obj.textureIndex]}
+              map={texture}
               roughness={0.5} metalness={0}
-              emissive="#FFF5E4" emissiveMap={textures[obj.textureIndex]} emissiveIntensity={0.65}
+              emissive="#FFF5E4" emissiveMap={texture} emissiveIntensity={0.65}
               side={THREE.DoubleSide}
+              transparent
+              depthWrite={false}
             />
           </mesh>
           <mesh geometry={borderGeometry} position={[0, -0.15, -0.01]}>
-            <meshStandardMaterial color={obj.borderColor} roughness={0.9} metalness={0} side={THREE.DoubleSide} />
+            <meshStandardMaterial color={obj.borderColor} roughness={0.9} metalness={0} side={THREE.DoubleSide} transparent depthWrite={false} />
           </mesh>
         </group>
-      ))}
+        );
+      })}
     </group>
   );
 };
@@ -904,15 +1000,16 @@ const SpiralLight = ({ theme, state, audioLevelRef, focusActive }: {
 };
 
 // --- Main Scene Experience ---
-const Experience = ({ sceneState, sceneModeRef, manualOrbitRef, yawVelocityRef, pitchVelocityRef, debugInfoRef, photoPaths, onSelectPhoto, theme, quality, resetSignal, audioLevelRef, focusActive, pauseOrbit, snowfall, snowSpeed, snowWind }: {
+const Experience = ({ sceneState, sceneModeRef, manualOrbitRef, yawVelocityRef, pitchVelocityRef, debugInfoRef, photos, deletingPhotoIds, onSelectPhoto, theme, quality, resetSignal, audioLevelRef, focusActive, pauseOrbit, snowfall, snowSpeed, snowWind }: {
   sceneState: SceneVisualState;
   sceneModeRef: React.MutableRefObject<SceneState>;
   manualOrbitRef: React.MutableRefObject<boolean>;
   yawVelocityRef: React.MutableRefObject<number>;
   pitchVelocityRef: React.MutableRefObject<number>;
   debugInfoRef: React.MutableRefObject<GestureDebugInfo>;
-  photoPaths: string[];
-  onSelectPhoto: (path: string) => void;
+  photos: MemoryPhoto[];
+  deletingPhotoIds: ReadonlySet<string>;
+  onSelectPhoto: (id: string) => void;
   theme: ThemePalette;
   quality: QualityLevel;
   resetSignal: number;
@@ -1000,7 +1097,13 @@ const Experience = ({ sceneState, sceneModeRef, manualOrbitRef, yawVelocityRef, 
       <group position={[0, -6, 0]}>
         <Foliage state={sceneState} theme={theme} quality={quality} focusActive={focusActive} />
         <Suspense fallback={null}>
-         <PhotoOrnaments state={sceneState} photoPaths={photoPaths} onSelectPhoto={onSelectPhoto} quality={quality} />
+         <PhotoOrnaments
+           state={sceneState}
+           photos={photos}
+           deletingPhotoIds={deletingPhotoIds}
+           onSelectPhoto={onSelectPhoto}
+           quality={quality}
+         />
            <ChristmasElements state={sceneState} theme={theme} quality={quality} />
            <FairyLights state={sceneState} theme={theme} quality={quality} focusActive={focusActive} />
            <TopStar state={sceneState} theme={theme} audioLevelRef={audioLevelRef} />
@@ -1326,7 +1429,11 @@ export default function GrandTreeApp() {
   const [cameraEnabled, setCameraEnabled] = useState(false);
   const [cameraPreview, setCameraPreview] = useSavedSetting('magic-tree-camera-preview', true, isBoolean);
   const [showLandmarks, setShowLandmarks] = useState(false);
-  const [photoPaths, setPhotoPaths] = useState<string[]>(CONFIG.photos.body);
+  const [photos, setPhotos] = useState<MemoryPhoto[]>([]);
+  const [deletedBuiltinIds, setDeletedBuiltinIds] = useState<string[]>([]);
+  const [photoLibraryReady, setPhotoLibraryReady] = useState(false);
+  const [photoLibraryError, setPhotoLibraryError] = useState<string | null>(null);
+  const [photoMutationBusy, setPhotoMutationBusy] = useState(false);
   const [selectedPhoto, setSelectedPhoto] = useState<string | null>(null);
   const [gestureState, setGestureState] = useState<GestureState>('NONE');
   const [trackingState, setTrackingState] = useState<TrackingState>('DISABLED');
@@ -1343,6 +1450,9 @@ export default function GrandTreeApp() {
   const [resetSignal, setResetSignal] = useState(0);
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [galleryMode, setGalleryMode] = useState<'grid' | 'slideshow'>('grid');
+  const [galleryEditing, setGalleryEditing] = useState(false);
+  const [selectedMemoryIds, setSelectedMemoryIds] = useState<Set<string>>(() => new Set());
+  const [deletingPhotoIds, setDeletingPhotoIds] = useState<Set<string>>(() => new Set());
   const [galleryIndex, setGalleryIndex] = useState(0);
   const [slideshowPlaying, setSlideshowPlaying] = useState(false);
   const [slideshowLoop, setSlideshowLoop] = useState(true);
@@ -1356,11 +1466,14 @@ export default function GrandTreeApp() {
   const [debugSnapshot, setDebugSnapshot] = useState(debugInfoRef.current);
   const audioLevelRef = useRef(0);
   const music = useMusicPlayer(audioLevelRef);
-  const uploadedPhotoUrlsRef = useRef<string[]>([]);
+  const uploadedPhotoUrlsRef = useRef(new Map<string, string>());
+  const photoRemovalTimersRef = useRef(new Set<number>());
+  const photoMutationRef = useRef(false);
   const rotationSensitivityRef = useRef(rotationSensitivity);
   const galleryTouchStartRef = useRef<number | null>(null);
   const galleryIndexRef = useRef(galleryIndex);
   const theme = THEMES[themeId];
+  const focusedPhoto = photos.find(photo => photo.id === selectedPhoto) ?? null;
   rotationSensitivityRef.current = rotationSensitivity;
   galleryIndexRef.current = galleryIndex;
 
@@ -1416,8 +1529,8 @@ export default function GrandTreeApp() {
       }, CONFIG.gestures.gatherDurationMs);
     }
   }, [updateSceneMode]);
-  const handleSelectPhoto = useCallback((path: string) => {
-    setSelectedPhoto(path);
+  const handleSelectPhoto = useCallback((id: string) => {
+    setSelectedPhoto(id);
     if (sceneModeRef.current !== 'PHOTO_FOCUS') {
       previousSceneModeRef.current = sceneModeRef.current;
       updateSceneMode('PHOTO_FOCUS');
@@ -1435,14 +1548,200 @@ export default function GrandTreeApp() {
     setTrackingState(current => current === state ? current : state);
   }, []);
 
+  const addPhotoFiles = useCallback(async (files: File[]) => {
+    if (!photoLibraryReady) {
+      setPhotoLibraryError('The local photo library is still loading. Please try again shortly.');
+      return;
+    }
+    const imageFiles = files.filter(file => file.type.startsWith('image/'));
+    if (imageFiles.length === 0) {
+      setPhotoLibraryError('Choose one or more supported image files.');
+      return;
+    }
+
+    const createdAt = Date.now();
+    const storedPhotos: StoredPhoto[] = imageFiles.map((file, index) => ({
+      id: `upload:${crypto.randomUUID()}`,
+      name: file.name,
+      mimeType: file.type,
+      lastModified: file.lastModified,
+      createdAt: createdAt + index,
+      blob: file
+    }));
+    const urls = storedPhotos.map(photo => URL.createObjectURL(photo.blob));
+    if (photoMutationRef.current) {
+      urls.forEach(url => URL.revokeObjectURL(url));
+      setPhotoLibraryError('Another photo library update is in progress. Please try again.');
+      return;
+    }
+    photoMutationRef.current = true;
+    setPhotoMutationBusy(true);
+
+    try {
+      await saveUploadedPhotos(storedPhotos);
+      const uploadedPhotos = storedPhotos.map((photo, index) => {
+        const src = urls[index];
+        uploadedPhotoUrlsRef.current.set(photo.id, src);
+        return { id: photo.id, name: photo.name, src, kind: 'uploaded' as const };
+      });
+      setPhotos(current => [...current, ...uploadedPhotos]);
+      setPhotoLibraryError(null);
+    } catch (error) {
+      urls.forEach(url => URL.revokeObjectURL(url));
+      setPhotoLibraryError(error instanceof Error ? error.message : 'Unable to save the selected photos.');
+    } finally {
+      photoMutationRef.current = false;
+      setPhotoMutationBusy(false);
+    }
+  }, [photoLibraryReady]);
+
   const handleUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files ?? []).filter(file => file.type.startsWith('image/'));
-    if (files.length === 0) return;
-    const uploadedPaths = files.map(file => URL.createObjectURL(file));
-    uploadedPhotoUrlsRef.current.push(...uploadedPaths);
-    setPhotoPaths(paths => [...paths, ...uploadedPaths]);
+    const files = Array.from(event.target.files ?? []);
     event.target.value = '';
+    if (files.length > 0) void addPhotoFiles(files);
   };
+
+  const handleDeleteMemories = useCallback(async (ids: string[]) => {
+    const targets = photos.filter(photo => ids.includes(photo.id) && !deletingPhotoIds.has(photo.id));
+    if (targets.length === 0 || photoMutationRef.current) return;
+
+    const uploadIds = targets.filter(photo => photo.kind === 'uploaded').map(photo => photo.id);
+    const nextDeletedBuiltinIds = new Set(deletedBuiltinIds);
+    targets.filter(photo => photo.kind === 'builtin').forEach(photo => nextDeletedBuiltinIds.add(photo.id));
+
+    photoMutationRef.current = true;
+    setPhotoMutationBusy(true);
+    try {
+      await savePhotoLibraryChanges(uploadIds, Array.from(nextDeletedBuiltinIds));
+      setPhotoLibraryError(null);
+      setDeletedBuiltinIds(Array.from(nextDeletedBuiltinIds));
+      setDeletingPhotoIds(current => new Set([...current, ...targets.map(photo => photo.id)]));
+      setSelectedMemoryIds(current => {
+        const next = new Set(current);
+        targets.forEach(photo => next.delete(photo.id));
+        return next;
+      });
+      if (selectedPhoto && targets.some(photo => photo.id === selectedPhoto)) closeFocusedPhoto();
+
+      const removalTimer = window.setTimeout(() => {
+        photoRemovalTimersRef.current.delete(removalTimer);
+        const targetIds = new Set(targets.map(photo => photo.id));
+        setPhotos(current => current.filter(photo => !targetIds.has(photo.id)));
+        setDeletingPhotoIds(current => {
+          const next = new Set(current);
+          targetIds.forEach(id => next.delete(id));
+          return next;
+        });
+
+        const releaseTimer = window.setTimeout(() => {
+          photoRemovalTimersRef.current.delete(releaseTimer);
+          targets.forEach(photo => {
+            const url = uploadedPhotoUrlsRef.current.get(photo.id);
+            if (!url) return;
+            URL.revokeObjectURL(url);
+            uploadedPhotoUrlsRef.current.delete(photo.id);
+          });
+        }, 80);
+        photoRemovalTimersRef.current.add(releaseTimer);
+      }, 420);
+      photoRemovalTimersRef.current.add(removalTimer);
+    } catch (error) {
+      setPhotoLibraryError(error instanceof Error ? error.message : 'Unable to update the photo library.');
+    } finally {
+      photoMutationRef.current = false;
+      setPhotoMutationBusy(false);
+    }
+  }, [closeFocusedPhoto, deletedBuiltinIds, deletingPhotoIds, photos, selectedPhoto]);
+
+  const deleteSingleMemory = (photo: MemoryPhoto) => {
+    if (window.confirm(`Delete "${photo.name}" from this browser's memories?`)) {
+      void handleDeleteMemories([photo.id]);
+    }
+  };
+
+  const deleteSelectedMemories = () => {
+    const count = selectedMemoryIds.size;
+    if (count === 0) return;
+    if (window.confirm(`Delete ${count} selected ${count === 1 ? 'memory' : 'memories'}?`)) {
+      void handleDeleteMemories(Array.from(selectedMemoryIds));
+    }
+  };
+
+  const clearAllMemories = () => {
+    if (photos.length === 0) return;
+    if (window.confirm(`Clear all ${photos.length} memories from this browser? Built-in photos will be hidden locally and uploaded photos will be removed from local storage.`)) {
+      void handleDeleteMemories(photos.map(photo => photo.id));
+    }
+  };
+
+  const restoreDefaultMemories = async () => {
+    if (deletedBuiltinIds.length === 0 || deletingPhotoIds.size > 0 || photoMutationRef.current) return;
+    if (!window.confirm('Restore the original built-in memories? Your uploaded photos will remain unchanged.')) return;
+
+    photoMutationRef.current = true;
+    setPhotoMutationBusy(true);
+    try {
+      await savePhotoLibraryChanges([], []);
+      setDeletedBuiltinIds([]);
+      setPhotos(current => [
+        ...DEFAULT_MEMORY_PHOTOS,
+        ...current.filter(photo => photo.kind === 'uploaded')
+      ]);
+      setPhotoLibraryError(null);
+    } catch (error) {
+      setPhotoLibraryError(error instanceof Error ? error.message : 'Unable to restore the built-in memories.');
+    } finally {
+      photoMutationRef.current = false;
+      setPhotoMutationBusy(false);
+    }
+  };
+
+  const toggleMemorySelection = (id: string) => {
+    setSelectedMemoryIds(current => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    let active = true;
+    loadPhotoLibrary().then(library => {
+      if (!active) return;
+      const validBuiltinIds = new Set(DEFAULT_MEMORY_PHOTOS.map(photo => photo.id));
+      const deleted = library.deletedBuiltinIds.filter(id => validBuiltinIds.has(id));
+      const deletedSet = new Set(deleted);
+      const uploads = library.uploads.map(photo => {
+        const src = URL.createObjectURL(photo.blob);
+        uploadedPhotoUrlsRef.current.set(photo.id, src);
+        return { id: photo.id, name: photo.name, src, kind: 'uploaded' as const };
+      });
+      setDeletedBuiltinIds(deleted);
+      setPhotos([
+        ...DEFAULT_MEMORY_PHOTOS.filter(photo => !deletedSet.has(photo.id)),
+        ...uploads
+      ]);
+      setPhotoLibraryError(null);
+    }).catch(error => {
+      if (!active) return;
+      uploadedPhotoUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+      uploadedPhotoUrlsRef.current.clear();
+      setPhotos(DEFAULT_MEMORY_PHOTOS);
+      setPhotoLibraryError(error instanceof Error ? error.message : 'Unable to load the local photo library.');
+    }).finally(() => {
+      if (active) setPhotoLibraryReady(true);
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (photos.length === 0) {
+      if (galleryIndex !== 0) setGalleryIndex(0);
+    } else if (galleryIndex >= photos.length) {
+      setGalleryIndex(photos.length - 1);
+    }
+  }, [galleryIndex, photos.length]);
 
   const finishIntro = useCallback(() => {
     setIntroComplete(true);
@@ -1450,9 +1749,9 @@ export default function GrandTreeApp() {
     updateSceneMode('TREE');
   }, [updateSceneMode]);
   const changeSlide = useCallback((direction: number) => {
-    if (photoPaths.length === 0) return;
-    setGalleryIndex(index => (index + direction + photoPaths.length) % photoPaths.length);
-  }, [photoPaths.length]);
+    if (photos.length === 0) return;
+    setGalleryIndex(index => (index + direction + photos.length) % photos.length);
+  }, [photos.length]);
   const openGallery = () => {
     setSelectedPhoto(null);
     if (sceneModeRef.current === 'PHOTO_FOCUS') {
@@ -1460,12 +1759,16 @@ export default function GrandTreeApp() {
     }
     setGalleryIndex(0);
     setGalleryMode('grid');
+    setGalleryEditing(false);
+    setSelectedMemoryIds(new Set());
     setSlideshowPlaying(false);
     setGalleryOpen(true);
     setUiVisible(true);
   };
   const closeGallery = useCallback(() => {
     setGalleryOpen(false);
+    setGalleryEditing(false);
+    setSelectedMemoryIds(new Set());
     setSlideshowPlaying(false);
   }, []);
   const resetView = () => {
@@ -1488,6 +1791,9 @@ export default function GrandTreeApp() {
 
   useEffect(() => () => {
     uploadedPhotoUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+    uploadedPhotoUrlsRef.current.clear();
+    photoRemovalTimersRef.current.forEach(timer => window.clearTimeout(timer));
+    photoRemovalTimersRef.current.clear();
     if (sceneTransitionTimerRef.current !== null) window.clearTimeout(sceneTransitionTimerRef.current);
   }, []);
 
@@ -1498,10 +1804,10 @@ export default function GrandTreeApp() {
   }, [uiVisible]);
 
   useEffect(() => {
-    if (!galleryOpen || galleryMode !== 'slideshow' || !slideshowPlaying || photoPaths.length < 2) return;
+    if (!galleryOpen || galleryMode !== 'slideshow' || !slideshowPlaying || photos.length < 2) return;
     const timer = window.setInterval(() => {
       const currentIndex = galleryIndexRef.current;
-      if (currentIndex + 1 < photoPaths.length) {
+      if (currentIndex + 1 < photos.length) {
         setGalleryIndex(currentIndex + 1);
       } else if (slideshowLoop) {
         setGalleryIndex(0);
@@ -1510,7 +1816,7 @@ export default function GrandTreeApp() {
       }
     }, 3600);
     return () => window.clearInterval(timer);
-  }, [galleryOpen, galleryMode, slideshowPlaying, slideshowLoop, photoPaths.length]);
+  }, [galleryOpen, galleryMode, slideshowPlaying, slideshowLoop, photos.length]);
 
   useEffect(() => {
     const reveal = () => setUiVisible(true);
@@ -1573,7 +1879,8 @@ export default function GrandTreeApp() {
           yawVelocityRef={yawVelocityRef}
           pitchVelocityRef={pitchVelocityRef}
           debugInfoRef={debugInfoRef}
-          photoPaths={photoPaths}
+          photos={photos}
+          deletingPhotoIds={deletingPhotoIds}
           onSelectPhoto={handleSelectPhoto}
           theme={theme}
           quality={quality}
@@ -1693,7 +2000,7 @@ export default function GrandTreeApp() {
               </button>
               <label className="action-button upload-button">
                 <span>＋</span> Upload memories
-                <input type="file" accept="image/*" multiple onChange={handleUpload} />
+                <input type="file" accept="image/*" multiple disabled={!photoLibraryReady || photoMutationBusy} onChange={handleUpload} />
               </label>
               <button className={`action-button ${cameraEnabled ? 'action-button-active' : ''}`} onClick={() => setCameraEnabled(value => !value)}>
                 <span>{cameraEnabled ? '◉' : '◎'}</span> Gesture {cameraEnabled ? 'On' : 'Off'}
@@ -1702,9 +2009,10 @@ export default function GrandTreeApp() {
                 <span>◫</span> Preview {cameraPreview ? 'Shown' : 'Hidden'}
               </button>
               <button className="action-button" onClick={openGallery}>
-                <span>▧</span> Memory Gallery · {photoPaths.length}
+                <span>▧</span> Memory Gallery · {photos.length}
               </button>
             </div>
+            {photoLibraryError && <p className="photo-library-error" role="status">{photoLibraryError}</p>}
             <details className="music-player">
               <summary>
                 <span className={`music-wave ${music.isPlaying ? 'music-wave-playing' : ''}`} aria-hidden="true"><i /><i /><i /><i /></span>
@@ -1818,7 +2126,7 @@ export default function GrandTreeApp() {
               <button className="text-button" onClick={() => setUiVisible(false)}>Hide UI</button>
             </div>
             <p className="memory-count">
-              {photoPaths.length} memories <span>·</span>
+              {photos.length} memories <span>·</span>
               {sceneMode.toLowerCase().replace('_', ' ')}
               <span>·</span>
               {cameraEnabled ? gestureState.toLowerCase().replace('_', ' ') : 'gesture control off'}
@@ -1845,7 +2153,7 @@ export default function GrandTreeApp() {
           <header className="gallery-header">
             <div>
               <span className="gallery-eyebrow">A PRIVATE COLLECTION</span>
-              <h2>Memory Gallery <small>{photoPaths.length.toString().padStart(2, '0')}</small></h2>
+              <h2>Memory Gallery <small>{photos.length.toString().padStart(2, '0')}</small></h2>
             </div>
             <button className="gallery-close" onClick={closeGallery} aria-label="Close gallery">×</button>
           </header>
@@ -1853,15 +2161,107 @@ export default function GrandTreeApp() {
             <button className={galleryMode === 'grid' ? 'gallery-tab-active' : ''} onClick={() => { setGalleryMode('grid'); setSlideshowPlaying(false); }}>Grid view</button>
             <button className={galleryMode === 'slideshow' ? 'gallery-tab-active' : ''} onClick={() => setGalleryMode('slideshow')}>Slideshow</button>
           </nav>
-          {galleryMode === 'grid' ? (
-            <div className="gallery-grid">
-              {photoPaths.map((path, index) => (
-                <button className="gallery-tile" key={`${path}-${index}`} onClick={() => { setGalleryIndex(index); setGalleryMode('slideshow'); }}>
-                  <span className="gallery-tile-image"><img src={path} alt={`Memory ${index + 1}`} loading="lazy" /></span>
-                  <span className="gallery-tile-count">{(index + 1).toString().padStart(2, '0')}</span>
+          <div className={`gallery-manager ${galleryEditing ? 'gallery-manager-editing' : ''}`}>
+            <label className="gallery-manager-button">
+              <span aria-hidden="true">＋</span> Add Memories
+              <input type="file" accept="image/*" multiple disabled={!photoLibraryReady || photoMutationBusy} onChange={handleUpload} />
+            </label>
+            {galleryEditing ? (
+              <>
+                <button
+                  className="gallery-manager-button"
+                  disabled={!photoLibraryReady || photos.length === 0 || deletingPhotoIds.size > 0 || photoMutationBusy}
+                  onClick={() => {
+                    const availableIds = photos.filter(photo => !deletingPhotoIds.has(photo.id)).map(photo => photo.id);
+                    const allSelected = availableIds.length > 0 && availableIds.every(id => selectedMemoryIds.has(id));
+                    setSelectedMemoryIds(allSelected ? new Set() : new Set(availableIds));
+                  }}
+                >
+                  {photos.length > 0 && photos.every(photo => selectedMemoryIds.has(photo.id)) ? 'Deselect All' : 'Select All'}
                 </button>
-              ))}
-              {photoPaths.length === 0 && <p className="gallery-empty">Upload a memory to begin your collection.</p>}
+                <button className="gallery-manager-button gallery-manager-danger" disabled={!photoLibraryReady || selectedMemoryIds.size === 0 || deletingPhotoIds.size > 0 || photoMutationBusy} onClick={deleteSelectedMemories}>
+                  Delete Selected{selectedMemoryIds.size > 0 ? ` (${selectedMemoryIds.size})` : ''}
+                </button>
+                <button className="gallery-manager-button gallery-manager-danger" disabled={!photoLibraryReady || photos.length === 0 || deletingPhotoIds.size > 0 || photoMutationBusy} onClick={clearAllMemories}>
+                  Clear All Memories
+                </button>
+                <button className="gallery-manager-button" disabled={!photoLibraryReady || deletedBuiltinIds.length === 0 || deletingPhotoIds.size > 0 || photoMutationBusy} onClick={() => void restoreDefaultMemories()}>
+                  Restore Default Memories
+                </button>
+                <button
+                  className="gallery-manager-button gallery-manager-done"
+                  onClick={() => {
+                    setGalleryEditing(false);
+                    setSelectedMemoryIds(new Set());
+                  }}
+                >
+                  Done
+                </button>
+              </>
+            ) : (
+              <button
+                className="gallery-manager-button"
+                disabled={!photoLibraryReady || photoMutationBusy}
+                onClick={() => {
+                  setGalleryEditing(true);
+                  setGalleryMode('grid');
+                  setSlideshowPlaying(false);
+                  setSelectedMemoryIds(new Set());
+                }}
+              >
+                Edit Memories
+              </button>
+            )}
+          </div>
+          {photoLibraryError && <p className="photo-library-error gallery-storage-error" role="status">{photoLibraryError}</p>}
+          {!photoLibraryReady && <p className="gallery-empty gallery-loading">Loading your memories…</p>}
+          {galleryMode === 'grid' ? (
+            <div className={`gallery-grid ${galleryEditing ? 'gallery-grid-editing' : ''}`}>
+              {photos.map((photo, index) => {
+                const isSelected = selectedMemoryIds.has(photo.id);
+                const isDeleting = deletingPhotoIds.has(photo.id);
+                return (
+                  <article
+                    className={`gallery-tile ${isSelected ? 'gallery-tile-selected' : ''} ${isDeleting ? 'gallery-tile-deleting' : ''}`}
+                    key={photo.id}
+                  >
+                    <button
+                      className="gallery-tile-open"
+                      type="button"
+                      aria-label={galleryEditing ? `${isSelected ? 'Deselect' : 'Select'} ${photo.name}` : `Open ${photo.name}`}
+                      aria-pressed={galleryEditing ? isSelected : undefined}
+                      disabled={isDeleting}
+                      onClick={() => {
+                        if (galleryEditing) toggleMemorySelection(photo.id);
+                        else {
+                          setGalleryIndex(index);
+                          setGalleryMode('slideshow');
+                        }
+                      }}
+                    >
+                      <span className="gallery-tile-image"><img src={photo.src} alt={photo.name} loading="lazy" /></span>
+                      <span className="gallery-tile-count">{(index + 1).toString().padStart(2, '0')}</span>
+                      {isSelected && <span className="gallery-tile-selected-mark" aria-hidden="true">✓</span>}
+                    </button>
+                    {galleryEditing && (
+                      <button
+                        className="gallery-delete-button"
+                        type="button"
+                        aria-label={`Delete ${photo.name}`}
+                        title={`Delete ${photo.name}`}
+                        disabled={isDeleting || !photoLibraryReady || photoMutationBusy}
+                        onClick={() => deleteSingleMemory(photo)}
+                      >
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 3v6m4-6v6" />
+                        </svg>
+                      </button>
+                    )}
+                  </article>
+                );
+              })}
+              {photos.length === 0 && photoLibraryReady && <p className="gallery-empty">No memories yet. Add a photo or restore the default memories.</p>}
+              {photos.length === 0 && !photoLibraryReady && <p className="gallery-empty">Loading your memories…</p>}
             </div>
           ) : (
             <div
@@ -1874,26 +2274,26 @@ export default function GrandTreeApp() {
                 if (start !== null && end !== undefined && Math.abs(end - start) > 42) changeSlide(end < start ? 1 : -1);
               }}
             >
-              {photoPaths.length > 0 ? (
+              {photos.length > 0 ? (
                 <>
                   <button className="slide-arrow slide-previous" aria-label="Previous photo" onClick={() => changeSlide(-1)}>‹</button>
-                  <figure className="gallery-slide-frame" key={`${photoPaths[galleryIndex]}-${galleryIndex}`}>
-                    <img src={photoPaths[galleryIndex]} alt={`Memory ${galleryIndex + 1}`} />
+                  <figure className="gallery-slide-frame" key={`${photos[galleryIndex]?.id ?? 'empty'}-${galleryIndex}`}>
+                    <img src={photos[galleryIndex]?.src ?? ''} alt={photos[galleryIndex]?.name ?? 'Memory'} />
                   </figure>
                   <button className="slide-arrow slide-next" aria-label="Next photo" onClick={() => changeSlide(1)}>›</button>
                   <div className="gallery-slide-controls">
-                    <span>{(galleryIndex + 1).toString().padStart(2, '0')} / {photoPaths.length.toString().padStart(2, '0')}</span>
+                    <span>{(galleryIndex + 1).toString().padStart(2, '0')} / {photos.length.toString().padStart(2, '0')}</span>
                     <button onClick={() => setSlideshowPlaying(value => !value)}>{slideshowPlaying ? 'Pause' : 'Play'}</button>
                     <button className={slideshowLoop ? 'gallery-loop-active' : ''} onClick={() => setSlideshowLoop(value => !value)}>Loop {slideshowLoop ? 'On' : 'Off'}</button>
                   </div>
                 </>
-              ) : <p className="gallery-empty">Upload a memory to begin your collection.</p>}
+              ) : <p className="gallery-empty">{photoLibraryReady ? 'No memories yet. Add a photo or restore the default memories.' : 'Loading your memories…'}</p>}
             </div>
           )}
         </section>
       )}
 
-      {selectedPhoto && (
+      {focusedPhoto && (
         <div
           role="dialog"
           aria-label="Memory photograph"
@@ -1902,7 +2302,7 @@ export default function GrandTreeApp() {
           onClick={closeFocusedPhoto}
         >
           <div className="photo-focus-frame" onClick={event => event.stopPropagation()}>
-            <img src={selectedPhoto} alt="A memory" />
+            <img src={focusedPhoto.src} alt={focusedPhoto.name} />
             <button className="photo-close" aria-label="Close photograph" onClick={closeFocusedPhoto}>×</button>
           </div>
           <p>A moment in our universe</p>
